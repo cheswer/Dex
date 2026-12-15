@@ -1135,7 +1135,6 @@ end)
 		context:AddRegistered("ADD_PROPERTY")
 		context:AddRegistered("SAVE_INST")
 		context:AddRegistered("SELECT_ALL_SAVE")
-		context:AddRegistered("SELECT_ALL_SAVE_CHUNKED")
 		context:AddRegistered("COPY_API_PAGE")
 		-- context:AddRegistered("CALL_FUNCTION")
                 -- context:AddRegistered("VIEW_CONNECTIONS")
@@ -1655,7 +1654,7 @@ end)
 
 				-- Select All & Save Game: selects every service in the Explorer and saves the whole
 				-- experience as a binary .rbxl in the executor workspace (Delta), ready for Roblox Studio.
-				Explorer.SelectAllAndSave = function()
+				Explorer.SelectAllAndSaveSingle = function()
 					if Explorer.SavingAll then
 						warn("[Dex] A full save is already running.")
 						return
@@ -1728,9 +1727,6 @@ end)
 					end)
 				end
 
-				context:Register("SELECT_ALL_SAVE",{Name = "Select All & Save Game (.rbxl)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
-					Explorer.SelectAllAndSave()
-				end})
 
 				-- Select All & Save Game (Chunked): anti-crash version for big games.
 				-- Saves the game in small parts (one file per part), merges every part right away into
@@ -1741,8 +1737,9 @@ end)
 						return
 					end
 
-					local CHUNK_LIMIT = 2000 -- max instances per part (lower it if Roblox still crashes)
-					local CHUNK_PAUSE = 1.5 -- seconds to rest between parts
+					local CHUNK_LIMIT = 250 -- max instances per part (lower it if Roblox still crashes)
+					local CHUNK_PAUSE = 1 -- seconds to rest between parts
+					local YIELD_EVERY = 250 -- while planning, rest a frame every N visited instances (no freezes)
 					local SKIP_CLASSES = {Chat = true, CoreGui = true, CorePackages = true, Players = true}
 
 					if not (env.readfile and env.writefile and env.appendfile and env.isfile) then
@@ -1798,9 +1795,29 @@ end)
 						return last
 					end
 
-					local function countDesc(obj)
-						local ok, n = pcall(function() return #obj:GetDescendants() end)
-						return ok and n or 0
+					-- counts descendants WITHOUT building a giant GetDescendants table: it stops as soon as the
+					-- count passes `cap` (we only need to know "is it bigger than a part?") and yields often
+					local workDone = 0
+					local function countDesc(obj, cap)
+						cap = cap or CHUNK_LIMIT
+						local total, stack, top = 0, {obj}, 1
+						while top > 0 do
+							local cur = stack[top]
+							stack[top] = nil
+							top = top - 1
+							local ok, kids = pcall(cur.GetChildren, cur)
+							if ok then
+								total = total + #kids
+								if total > cap then return total end
+								for i = 1, #kids do
+									top = top + 1
+									stack[top] = kids[i]
+								end
+							end
+							workDone = workDone + 1
+							if workDone % YIELD_EVERY == 0 then task.wait() end
+						end
+						return total
 					end
 
 					local function isPlayerCharacter(obj)
@@ -1856,7 +1873,17 @@ end)
 							headerWritten = true
 						end
 						setPath(path)
-						env.appendfile(finalFile, content:sub(itemStart, lastItemEnd) .. "\n")
+
+						-- every part numbers its instances from scratch: prefix the ids so parts never collide when merged
+						local prefix = "P" .. chunkIndex .. "_"
+						local body = content:sub(itemStart, lastItemEnd)
+						body = body:gsub('referent="([^"]*)"', function(r) return 'referent="' .. prefix .. r .. '"' end)
+						body = body:gsub('(<Ref name="[^"]*">)([^<]*)(</Ref>)', function(a, v, c)
+							if v == "" or v == "null" then return a .. v .. c end
+							return a .. prefix .. v .. c
+						end)
+						env.appendfile(finalFile, body .. "\n")
+						body = nil
 
 						local ssStart = string.find(content, "<SharedStrings>", lastItemEnd, true)
 						if ssStart then
@@ -1872,6 +1899,13 @@ end)
 							end
 						end
 						return true
+					end
+
+					-- removes a part file as soon as it has been merged (so the workspace never fills up with parts)
+					local function dropPart(file)
+						local deleted = false
+						if type(delfile) == "function" then deleted = pcall(delfile, file) end
+						if not deleted then pcall(env.writefile, file, "") end
 					end
 
 					local function emit(objs, path)
@@ -1893,7 +1927,7 @@ end)
 							else
 								local mOk, mErr = pcall(mergeChunk, file, path)
 								if mOk and mErr == true then
-									mergedFiles[#mergedFiles + 1] = file
+									dropPart(file)
 								else
 									failedChunks = failedChunks + 1
 									keptFiles[#keptFiles + 1] = file
@@ -1969,9 +2003,6 @@ end)
 						Explorer.SavingAll = false
 
 						if closed and planOk and failedChunks == 0 then
-							if type(delfile) == "function" then
-								for _, f in next, mergedFiles do pcall(delfile, f) end
-							end
 							setTitle("Explorer - Saved!")
 							print("[Dex] Game saved in " .. chunkIndex .. " parts, merged into the executor workspace file: " .. finalFile .. " (open it with File > Open in Roblox Studio)")
 						elseif closed then
@@ -1986,8 +2017,19 @@ end)
 					end)
 				end
 
-				context:Register("SELECT_ALL_SAVE_CHUNKED",{Name = "Select All & Save Game (Chunked, anti-crash)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
-					Explorer.SelectAllAndSaveChunked()
+				-- Select All & Save Game: always saves in small parts and merges them into one file.
+				-- Only if the executor lacks file functions does it fall back to the old one-shot save.
+				Explorer.SelectAllAndSave = function()
+					if env.readfile and env.writefile and env.appendfile and env.isfile then
+						Explorer.SelectAllAndSaveChunked()
+					else
+						warn("[Dex] Your executor can't save in parts (readfile/writefile/appendfile/isfile missing), using the one-shot save.")
+						Explorer.SelectAllAndSaveSingle()
+					end
+				end
+
+				context:Register("SELECT_ALL_SAVE",{Name = "Select All & Save Game (in parts, .rbxlx)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
+					Explorer.SelectAllAndSave()
 				end})
 --[[
                 context:Register("VIEW_CONNECTIONS",{Name = "View Connections", OnClick = function()
