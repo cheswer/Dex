@@ -1135,6 +1135,7 @@ end)
 		context:AddRegistered("ADD_PROPERTY")
 		context:AddRegistered("SAVE_INST")
 		context:AddRegistered("SELECT_ALL_SAVE")
+		context:AddRegistered("SELECT_ALL_SAVE_CHUNKED")
 		context:AddRegistered("COPY_API_PAGE")
 		-- context:AddRegistered("CALL_FUNCTION")
                 -- context:AddRegistered("VIEW_CONNECTIONS")
@@ -1729,6 +1730,264 @@ end)
 
 				context:Register("SELECT_ALL_SAVE",{Name = "Select All & Save Game (.rbxl)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
 					Explorer.SelectAllAndSave()
+				end})
+
+				-- Select All & Save Game (Chunked): anti-crash version for big games.
+				-- Saves the game in small parts (one file per part), merges every part right away into
+				-- ONE .rbxlx file in the executor workspace, and pauses + collects garbage between parts.
+				Explorer.SelectAllAndSaveChunked = function()
+					if Explorer.SavingAll then
+						warn("[Dex] A full save is already running.")
+						return
+					end
+
+					local CHUNK_LIMIT = 2000 -- max instances per part (lower it if Roblox still crashes)
+					local CHUNK_PAUSE = 1.5 -- seconds to rest between parts
+					local SKIP_CLASSES = {Chat = true, CoreGui = true, CorePackages = true, Players = true}
+
+					if not (env.readfile and env.writefile and env.appendfile and env.isfile) then
+						warn("[Dex] Chunked save needs readfile, writefile, appendfile and isfile in your executor.")
+						return
+					end
+
+					-- 1) select everything
+					local rootNode = nodes[game]
+					if not rootNode then return end
+					local rootList, newSelection = {}, {}
+					for i = 1, #rootNode do
+						newSelection[#newSelection + 1] = rootNode[i]
+						rootList[#rootList + 1] = rootNode[i].Obj
+					end
+					if #newSelection > 0 then
+						selection:SetTable(newSelection)
+						pcall(Explorer.ViewNode, newSelection[1])
+					end
+
+					-- 2) save in parts
+					local method = Settings.SaveInstance and Settings.SaveInstance.Method or "DexRESerializer"
+					local canBatch = method ~= "UniversalSynSaveInstance" -- only Dex's serializer takes a list of objects
+					local baseName = env.parsefile("Place_" .. tostring(game.PlaceId) .. "_Chunked_" .. os.time())
+					local finalFile = baseName .. ".rbxlx"
+
+					local function setTitle(text)
+						pcall(function() Explorer.Window:SetTitle(text) end)
+					end
+
+					local function makeOptions()
+						return {
+							Decompile = true, DecompileTimeout = 10, MaxThreads = 2,
+							DecompileIgnore = {"Chat", "CoreGui", "CorePackages"},
+							NilInstances = false, RemovePlayerCharacters = true, SavePlayers = false,
+							IgnoreDefaultProps = true, IgnoreNotArchivable = true,
+							Binary = false, Mode = "full", ShowStatus = false, ReadMe = false, Clipboard = false
+						}
+					end
+
+					local function xmlEscape(s)
+						return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
+					end
+
+					local function findLast(str, needle, from)
+						local last, pos = nil, from or 1
+						while true do
+							local p = string.find(str, needle, pos, true)
+							if not p then break end
+							last = p
+							pos = p + 1
+						end
+						return last
+					end
+
+					local function countDesc(obj)
+						local ok, n = pcall(function() return #obj:GetDescendants() end)
+						return ok and n or 0
+					end
+
+					local function isPlayerCharacter(obj)
+						local ok, plr = pcall(function() return service.Players:GetPlayerFromCharacter(obj) end)
+						return ok and plr ~= nil
+					end
+
+					-- merge state
+					local openStack, wrapId = {}, 0
+					local headerWritten = false
+					local sharedSet, sharedList = {}, {}
+					local mergedFiles, keptFiles = {}, {}
+					local chunkIndex, failedChunks = 0, 0
+
+					-- keeps the service/folder "wrappers" open while consecutive parts belong to them
+					local function setPath(path)
+						local common = 0
+						while common < #openStack and common < #path and openStack[common + 1] == path[common + 1] do
+							common = common + 1
+						end
+						for i = #openStack, common + 1, -1 do
+							env.appendfile(finalFile, "</Item>\n")
+							openStack[i] = nil
+						end
+						for i = common + 1, #path do
+							wrapId = wrapId + 1
+							local o = path[i]
+							env.appendfile(finalFile, '<Item class="' .. xmlEscape(o.ClassName) .. '" referent="RBXDEXWRAP' .. wrapId .. '"><Properties><string name="Name">' .. xmlEscape(o.Name) .. '</string></Properties>\n')
+							openStack[i] = o
+						end
+					end
+
+					local function findChunkFile(name)
+						for _, ext in next, {".rbxlx", ".rbxmx"} do
+							if env.isfile(name .. ext) then return name .. ext end
+						end
+					end
+
+					local function mergeChunk(file, path)
+						local ok, content = pcall(env.readfile, file)
+						if not ok or type(content) ~= "string" then return false, "cannot read " .. file end
+						if not string.find(content:sub(1, 500), "<roblox", 1, true) then
+							return false, "serializer wrote a binary file, cannot merge"
+						end
+						local itemStart = string.find(content, "<Item ", 1, true)
+						if not itemStart then return true end -- empty part
+						local lastItemEnd = findLast(content, "</Item>", itemStart)
+						if not lastItemEnd then return false, "malformed part" end
+						lastItemEnd = lastItemEnd + #"</Item>" - 1
+
+						if not headerWritten then
+							env.writefile(finalFile, content:sub(1, itemStart - 1))
+							headerWritten = true
+						end
+						setPath(path)
+						env.appendfile(finalFile, content:sub(itemStart, lastItemEnd) .. "\n")
+
+						local ssStart = string.find(content, "<SharedStrings>", lastItemEnd, true)
+						if ssStart then
+							local ssEnd = string.find(content, "</SharedStrings>", ssStart, true)
+							if ssEnd then
+								local inner = content:sub(ssStart + #"<SharedStrings>", ssEnd - 1)
+								for md5, body in string.gmatch(inner, '<SharedString md5="([^"]+)">(.-)</SharedString>') do
+									if not sharedSet[md5] then
+										sharedSet[md5] = true
+										sharedList[#sharedList + 1] = '<SharedString md5="' .. md5 .. '">' .. body .. '</SharedString>'
+									end
+								end
+							end
+						end
+						return true
+					end
+
+					local function emit(objs, path)
+						chunkIndex = chunkIndex + 1
+						local chunkName = baseName .. "_part" .. chunkIndex
+						local label = tostring((path[1] or objs[1]).Name)
+						setTitle(("Explorer - Saving part %d (%s)..."):format(chunkIndex, label))
+
+						local target = canBatch and objs or objs[1]
+						local ok, res = pcall(env.saveinstance, target, chunkName, makeOptions())
+						if not ok or res == false then
+							failedChunks = failedChunks + 1
+							warn("[Dex] Part " .. chunkIndex .. " (" .. label .. ") failed to save: " .. tostring(res))
+						else
+							local file = findChunkFile(chunkName)
+							if not file then
+								failedChunks = failedChunks + 1
+								warn("[Dex] Part " .. chunkIndex .. " saved but its file was not found in the workspace.")
+							else
+								local mOk, mErr = pcall(mergeChunk, file, path)
+								if mOk and mErr == true then
+									mergedFiles[#mergedFiles + 1] = file
+								else
+									failedChunks = failedChunks + 1
+									keptFiles[#keptFiles + 1] = file
+									warn("[Dex] Part " .. chunkIndex .. " was not merged (kept as " .. file .. "): " .. tostring(mOk and mErr or mErr))
+								end
+							end
+						end
+
+						pcall(collectgarbage, "collect")
+						task.wait(CHUNK_PAUSE)
+					end
+
+					-- splits the game into parts (big folders/models/services are opened and split further)
+					local plan
+					plan = function(list, path)
+						local batch, batchSize = {}, 0
+						local function flush()
+							if #batch > 0 then
+								local b = batch
+								batch, batchSize = {}, 0
+								emit(b, path)
+							end
+						end
+						for i = 1, #list do
+							local obj = list[i]
+							local skip
+							if #path == 0 then skip = SKIP_CLASSES[obj.ClassName] else skip = isPlayerCharacter(obj) end
+							if not skip then
+								local size = 1 + countDesc(obj)
+								local kids
+								if size > CHUNK_LIMIT and (#path == 0 or obj:IsA("Folder") or obj:IsA("Model")) then
+									local okK, k = pcall(function() return obj:GetChildren() end)
+									if okK and #k > 0 then kids = k end
+								end
+								if kids then
+									flush()
+									local newPath = {}
+									for n = 1, #path do newPath[n] = path[n] end
+									newPath[#newPath + 1] = obj
+									plan(kids, newPath)
+								elseif canBatch then
+									if batchSize + size > CHUNK_LIMIT then flush() end
+									batch[#batch + 1] = obj
+									batchSize = batchSize + size
+								else
+									flush()
+									batch[1] = obj
+									flush()
+								end
+							end
+						end
+						flush()
+					end
+
+					Explorer.SavingAll = true
+					setTitle("Explorer - Planning parts...")
+
+					task.spawn(function()
+						local planOk, planErr = pcall(plan, rootList, {})
+
+						-- always close the file properly, even after an error, so what was saved is still importable
+						local closed = false
+						if headerWritten then
+							closed = pcall(function()
+								setPath({})
+								if #sharedList > 0 then
+									env.appendfile(finalFile, "<SharedStrings>\n" .. table.concat(sharedList, "\n") .. "\n</SharedStrings>\n")
+								end
+								env.appendfile(finalFile, "</roblox>")
+							end)
+						end
+
+						Explorer.SavingAll = false
+
+						if closed and planOk and failedChunks == 0 then
+							if type(delfile) == "function" then
+								for _, f in next, mergedFiles do pcall(delfile, f) end
+							end
+							setTitle("Explorer - Saved!")
+							print("[Dex] Game saved in " .. chunkIndex .. " parts, merged into the executor workspace file: " .. finalFile .. " (open it with File > Open in Roblox Studio)")
+						elseif closed then
+							setTitle("Explorer - Saved (with errors)")
+							warn("[Dex] Saved " .. finalFile .. " but " .. failedChunks .. " part(s) failed" .. (planOk and "" or (", stopped early: " .. tostring(planErr))) .. ". Parts that could not be merged stay as separate files in the workspace.")
+						else
+							setTitle("Explorer - Save failed")
+							warn("[Dex] Chunked save failed: " .. tostring(planErr or "nothing could be written") .. ". Individual part files (if any) are still in the workspace.")
+						end
+
+						task.delay(4, function() setTitle("Explorer") end)
+					end)
+				end
+
+				context:Register("SELECT_ALL_SAVE_CHUNKED",{Name = "Select All & Save Game (Chunked, anti-crash)", IconMap = Explorer.MiscIcons, Icon = "Save", OnClick = function()
+					Explorer.SelectAllAndSaveChunked()
 				end})
 --[[
                 context:Register("VIEW_CONNECTIONS",{Name = "View Connections", OnClick = function()
