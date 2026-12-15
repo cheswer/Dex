@@ -1131,6 +1131,7 @@ end)
 
 				if expanded == Explorer.SearchExpanded then context:AddRegistered("CLEAR_SEARCH_AND_JUMP_TO") end
 		if env.setclipboard then context:AddRegistered("COPY_PATH") end
+		context:AddRegistered("COPY_ALL_PATHS")
 		context:AddRegistered("INSERT_OBJECT")
 		context:AddRegistered("ADD_PROPERTY")
 		context:AddRegistered("SAVE_INST")
@@ -1611,6 +1612,155 @@ end)
 						resList[count] = "}"
 						env.setclipboard(table.concat(resList,"\n"))
 					end
+				end})
+
+				-- Copy All Paths: walks the selected items AND everything inside them (or every service if
+				-- nothing is selected) and writes one line per instance: Workspace>Folder>Part  (ClassName).
+				-- Goes to the clipboard (if it fits) and to a .txt in the executor workspace, in small
+				-- batches with pauses so big games don't lag.
+				Explorer.CopyAllPaths = function()
+					if Explorer.CopyingPaths then
+						warn("[Dex] Copy All Paths is already running.")
+						return
+					end
+
+					local SKIP = {CoreGui = true, CorePackages = true}
+					local FLUSH_EVERY = 500 -- lines per file write
+					local YIELD_EVERY = 250 -- instances visited per pause
+					local CLIP_LIMIT = 400000 -- max characters sent to the clipboard
+
+					local roots = {}
+					local sList = selection.List
+					if #sList > 0 then
+						for i = 1, #sList do roots[#roots + 1] = sList[i].Obj end
+					else
+						local rootNode = nodes[game]
+						if rootNode then
+							for i = 1, #rootNode do roots[#roots + 1] = rootNode[i].Obj end
+						end
+					end
+					if #roots == 0 then return end
+
+					local canFile = env.writefile and env.appendfile
+					local fileName = env.parsefile("Paths_" .. tostring(game.PlaceId) .. "_" .. os.time()) .. ".txt"
+
+					local function setTitle(text)
+						pcall(function() Explorer.Window:SetTitle(text) end)
+					end
+
+					-- full path of a root object (ancestors joined with ">")
+					local function pathOf(obj)
+						local parts, cur, guard = {}, obj, 0
+						while cur and cur ~= game and cur ~= oldgame and guard < 200 do
+							local ok, name = pcall(function() return cur.Name end)
+							parts[#parts + 1] = ok and tostring(name) or "?"
+							local okP, par = pcall(function() return cur.Parent end)
+							cur = okP and par or nil
+							guard = guard + 1
+						end
+						local out = {}
+						for i = #parts, 1, -1 do out[#out + 1] = parts[i] end
+						return table.concat(out, ">")
+					end
+
+					Explorer.CopyingPaths = true
+					setTitle("Explorer - Collecting paths...")
+
+					task.spawn(function()
+						local buffer, bufN = {}, 0 -- pending lines for the file
+						local clip, clipLen, clipFull = {}, 0, false
+						local total, visited, wroteFile = 0, 0, false
+
+						local function addLine(line)
+							total = total + 1
+							if not clipFull then
+								clipLen = clipLen + #line + 1
+								if clipLen > CLIP_LIMIT then
+									clipFull = true
+									clip = nil
+								else
+									clip[#clip + 1] = line
+								end
+							end
+							if canFile then
+								bufN = bufN + 1
+								buffer[bufN] = line
+								if bufN >= FLUSH_EVERY then
+									local data = table.concat(buffer, "\n") .. "\n"
+									buffer, bufN = {}, 0
+									local ok
+									if wroteFile then ok = pcall(env.appendfile, fileName, data) else ok = pcall(env.writefile, fileName, data) end
+									if ok then wroteFile = true end
+								end
+							end
+						end
+
+						local function run()
+							for r = 1, #roots do
+								local root = roots[r]
+								local okC, cls = pcall(function() return root.ClassName end)
+								if not (okC and SKIP[cls]) then
+									local stack, top = {{root, pathOf(root)}}, 1
+									while top > 0 do
+										local item = stack[top]
+										stack[top] = nil
+										top = top - 1
+										local obj, path = item[1], item[2]
+										local okN, className = pcall(function() return obj.ClassName end)
+										addLine(path .. "  (" .. (okN and className or "?") .. ")")
+
+										local okK, kids = pcall(obj.GetChildren, obj)
+										if okK then
+											for i = #kids, 1, -1 do
+												local k = kids[i]
+												local okName, kName = pcall(function() return k.Name end)
+												top = top + 1
+												stack[top] = {k, path .. ">" .. (okName and tostring(kName) or "?")}
+											end
+										end
+
+										visited = visited + 1
+										if visited % YIELD_EVERY == 0 then
+											setTitle("Explorer - Collecting paths (" .. total .. ")...")
+											task.wait()
+										end
+									end
+								end
+							end
+						end
+
+						local ok, err = pcall(run)
+
+						if canFile and bufN > 0 then
+							local data = table.concat(buffer, "\n") .. "\n"
+							local okW
+							if wroteFile then okW = pcall(env.appendfile, fileName, data) else okW = pcall(env.writefile, fileName, data) end
+							if okW then wroteFile = true end
+						end
+
+						Explorer.CopyingPaths = false
+
+						local copied = false
+						if clip and env.setclipboard then
+							copied = pcall(env.setclipboard, table.concat(clip, "\n"))
+						end
+
+						if ok then
+							setTitle("Explorer - " .. total .. " paths")
+						else
+							setTitle("Explorer - Paths stopped")
+							warn("[Dex] Copy All Paths stopped early: " .. tostring(err))
+						end
+						print("[Dex] " .. total .. " paths collected."
+							.. (copied and " Copied to the clipboard." or (clipFull and " Too long for the clipboard." or ""))
+							.. (wroteFile and (" Saved in the executor workspace: " .. fileName) or ""))
+
+						task.delay(4, function() setTitle("Explorer") end)
+					end)
+				end
+
+				context:Register("COPY_ALL_PATHS",{Name = "Copy All Paths (with everything inside)", IconMap = copypathiconmapyay, Icon = 50, OnClick = function()
+					Explorer.CopyAllPaths()
 				end})
 
 				context:Register("INSERT_OBJECT",{Name = "Insert Object", IconMap = Explorer.MiscIcons, Icon = "InsertObject", OnClick = function()
